@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -9,6 +12,28 @@ import numpy as np
 from dotenv import load_dotenv
 
 load_dotenv()
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+# Normalized (x0, y0, x1, y1) regions on a 1080p PS5 frame.
+# Wide enough to tolerate slight Y-shift of the OK button and dark/light dimming.
+POPUP_BOX_NORM = (0.24, 0.27, 0.76, 0.73)
+OK_SEARCH_NORM = (0.33, 0.50, 0.67, 0.70)
+COMPLETE_ROI_NORM = (0.27, 0.34, 0.45, 0.45)
+
+
+@dataclass
+class TargetTemplates:
+    ok_templates: list[tuple[str, np.ndarray]]
+    complete_templates: list[tuple[str, np.ndarray]]
+
+
+def env_int(key: str, default: int) -> int:
+    return int(os.getenv(key, str(default)).strip())
+
+
+def env_float(key: str, default: float) -> float:
+    return float(os.getenv(key, str(default)).strip())
 
 
 def open_capture(index: int, width: int, height: int) -> cv2.VideoCapture:
@@ -21,188 +46,217 @@ def open_capture(index: int, width: int, height: int) -> cv2.VideoCapture:
     return cap
 
 
+def crop_norm(img: np.ndarray, rect: tuple[float, float, float, float]) -> np.ndarray:
+    h, w = img.shape[:2]
+    x0 = max(0, min(w - 1, int(w * rect[0])))
+    y0 = max(0, min(h - 1, int(h * rect[1])))
+    x1 = max(x0 + 1, min(w, int(w * rect[2])))
+    y1 = max(y0 + 1, min(h, int(h * rect[3])))
+    return img[y0:y1, x0:x1]
+
+
 def normalize_gray(img: np.ndarray) -> np.ndarray:
     gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
     return clahe.apply(gray)
 
 
-def find_popup_box(frame: np.ndarray) -> tuple[int, int, int, int] | None:
-    h, w = frame.shape[:2]
-    gray = normalize_gray(frame)
-    edges = cv2.Canny(gray, 40, 120)
-    edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+def edge_map(img: np.ndarray) -> np.ndarray:
+    norm = normalize_gray(img)
+    blurred = cv2.GaussianBlur(norm, (3, 3), 0)
+    return cv2.Canny(blurred, 50, 150)
 
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best = None
+
+def build_target_crops(target_dir: Path, cropped_dir: Path) -> TargetTemplates:
+    cropped_dir.mkdir(parents=True, exist_ok=True)
+
+    # Optional user-supplied tight overrides in TARGET_CROPPED_DIR:
+    #   ref_ok*.png / ref_complete*.png
+    manual_ok = sorted(
+        p
+        for p in cropped_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in IMAGE_EXTS
+        and p.stem.startswith("ref_ok")
+    )
+    manual_complete = sorted(
+        p
+        for p in cropped_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in IMAGE_EXTS
+        and p.stem.startswith("ref_complete")
+    )
+
+    ok_templates: list[tuple[str, np.ndarray]] = []
+    complete_templates: list[tuple[str, np.ndarray]] = []
+
+    if target_dir.exists():
+        for path in sorted(target_dir.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in IMAGE_EXTS:
+                continue
+            img = cv2.imread(str(path))
+            if img is None:
+                continue
+
+            stem = path.stem
+            popup = crop_norm(img, POPUP_BOX_NORM)
+            ok_crop = crop_norm(img, OK_SEARCH_NORM)
+            complete_crop = crop_norm(img, COMPLETE_ROI_NORM)
+
+            cv2.imwrite(str(cropped_dir / f"{stem}_popup.png"), popup)
+            cv2.imwrite(str(cropped_dir / f"{stem}_ok_band.png"), ok_crop)
+            cv2.imwrite(str(cropped_dir / f"{stem}_complete_roi.png"), complete_crop)
+
+            if not manual_ok:
+                # Tighter pill slice from the center of the OK band
+                oh, ow = ok_crop.shape[:2]
+                pill = ok_crop[
+                    int(oh * 0.15) : int(oh * 0.85), int(ow * 0.08) : int(ow * 0.92)
+                ]
+                cv2.imwrite(str(cropped_dir / f"{stem}_ok_pill.png"), pill)
+                ok_templates.append((stem, edge_map(pill)))
+
+            if not manual_complete and "complete" in stem.lower():
+                complete_templates.append((stem, edge_map(complete_crop)))
+
+    for p in manual_ok:
+        img = cv2.imread(str(p))
+        if img is not None:
+            ok_templates.append((p.stem, edge_map(img)))
+
+    for p in manual_complete:
+        img = cv2.imread(str(p))
+        if img is not None:
+            complete_templates.append((p.stem, edge_map(img)))
+
+    return TargetTemplates(
+        ok_templates=ok_templates, complete_templates=complete_templates
+    )
+
+
+def match_edges(
+    search_bgr: np.ndarray, templates: list[tuple[str, np.ndarray]]
+) -> tuple[float, str]:
+    if search_bgr.size == 0 or not templates:
+        return 0.0, ""
+    search_edges = edge_map(search_bgr)
+    sh, sw = search_edges.shape[:2]
+
     best_score = 0.0
+    best_name = ""
 
-    for cnt in contours:
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        area = bw * bh
-        if area < (w * h) * 0.08 or area > (w * h) * 0.65:
-            continue
-        cx, cy = x + bw / 2, y + bh / 2
-        if not (w * 0.35 <= cx <= w * 0.65 and h * 0.30 <= cy <= h * 0.70):
-            continue
-        aspect = bw / max(bh, 1)
-        if not (1.3 <= aspect <= 3.5):
-            continue
-        score = area * (1.0 - abs(cx - w / 2) / w)
-        if score > best_score:
-            best_score = score
-            best = (x, y, bw, bh)
+    for name, tmpl in templates:
+        for scale in (0.9, 1.0, 1.1):
+            tw = int(tmpl.shape[1] * scale)
+            th = int(tmpl.shape[0] * scale)
+            if tw < 12 or th < 12 or tw > sw or th > sh:
+                continue
+            resized = cv2.resize(tmpl, (tw, th), interpolation=cv2.INTER_AREA)
+            if cv2.countNonZero(resized) == 0:
+                continue
+            res = cv2.matchTemplate(search_edges, resized, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, _ = cv2.minMaxLoc(res)
+            score = float(max_val)
+            if score > best_score:
+                best_score = score
+                best_name = name
 
-    return best
+    return best_score, best_name
 
 
-def save_debug_segment(
+def write_debug_frame(
     debug_dir: Path,
     frame: np.ndarray,
-    box: tuple[int, int, int, int],
-    popup: np.ndarray,
-    ok_roi: np.ndarray,
+    ok_search: np.ndarray,
     complete_roi: np.ndarray,
     ok_score: float,
+    ok_match: str,
     complete_score: float,
+    complete_match: str,
     hits: int,
     confirm_hits: int,
+    status: str,
 ) -> None:
-    debug_dir.mkdir(parents=True, exist_ok=True)
-    x, y, bw, bh = box
-
+    h, w = frame.shape[:2]
     overlay = frame.copy()
-    cv2.rectangle(overlay, (x, y), (x + bw, y + bh), (0, 255, 0), 2)
-    label = f"ok={ok_score:.3f} complete={complete_score:.3f} hits={hits}/{confirm_hits}"
-    text_y = max(28, y - 10)
-    cv2.putText(
-        overlay,
-        label,
-        (x, text_y),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.75,
-        (0, 255, 0),
-        2,
-        cv2.LINE_AA,
-    )
 
-    cv2.imwrite(str(debug_dir / "last_box_overlay.png"), overlay)
-    cv2.imwrite(str(debug_dir / "last_popup.png"), popup)
-    cv2.imwrite(str(debug_dir / "last_ok_roi.png"), ok_roi)
-    cv2.imwrite(str(debug_dir / "last_complete_roi.png"), complete_roi)
-    (debug_dir / "last_meta.txt").write_text(
-        f"box={box}\nok_score={ok_score:.4f}\ncomplete_score={complete_score:.4f}\nhits={hits}/{confirm_hits}\n",
-        encoding="utf-8",
-    )
+    def rect_pts(
+        r: tuple[float, float, float, float],
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        return (int(w * r[0]), int(h * r[1])), (int(w * r[2]), int(h * r[3]))
 
+    p1, p2 = rect_pts(POPUP_BOX_NORM)
+    o1, o2 = rect_pts(OK_SEARCH_NORM)
+    c1, c2 = rect_pts(COMPLETE_ROI_NORM)
 
-def crop_and_save_targets(target_dir: Path, out_dir: Path) -> list[dict]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    templates: list[dict] = []
+    cv2.rectangle(overlay, p1, p2, (255, 200, 0), 2)
+    cv2.rectangle(overlay, o1, o2, (0, 255, 0), 2)
+    cv2.rectangle(overlay, c1, c2, (0, 180, 255), 2)
 
-    for path in sorted(target_dir.glob("*")):
-        if path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
-            continue
-        img = cv2.imread(str(path))
-        if img is None:
-            continue
-
-        box = find_popup_box(img)
-        if box is None:
-            h, w = img.shape[:2]
-            box = (int(w * 0.25), int(h * 0.28), int(w * 0.50), int(h * 0.44))
-
-        x, y, bw, bh = box
-        popup = img[y : y + bh, x : x + bw]
-        stem = path.stem
-
-        popup_path = out_dir / f"{stem}_popup.png"
-        ok_roi = popup[int(bh * 0.52) : int(bh * 0.92), int(bw * 0.25) : int(bw * 0.75)]
-        complete_roi = popup[
-            int(bh * 0.05) : int(bh * 0.38), int(bw * 0.03) : int(bw * 0.45)
-        ]
-
-        ok_path = out_dir / f"{stem}_ok.png"
-        complete_path = out_dir / f"{stem}_complete.png"
-
-        cv2.imwrite(str(popup_path), popup)
-        cv2.imwrite(str(ok_path), ok_roi)
-        cv2.imwrite(str(complete_path), complete_roi)
-
-        templates.append(
-            {
-                "name": stem,
-                "is_complete": "complete" in stem.lower(),
-                "box": box,
-                "ok_tmpl": normalize_gray(ok_roi),
-                "complete_tmpl": normalize_gray(complete_roi),
-            }
+    lines = [
+        f"status={status} hits={hits}/{confirm_hits}",
+        f"ok={ok_score:.3f} ({ok_match or '-'})  complete={complete_score:.3f} ({complete_match or '-'})",
+    ]
+    for i, line in enumerate(lines):
+        y = 36 + i * 30
+        cv2.putText(
+            overlay,
+            line,
+            (24, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0),
+            2,
+            cv2.LINE_AA,
         )
 
-    return templates
-
-
-def match_best(roi_gray: np.ndarray, tmpl_gray: np.ndarray) -> float:
-    if roi_gray.size == 0 or tmpl_gray.size == 0:
-        return 0.0
-    rh, rw = roi_gray.shape[:2]
-    best = 0.0
-    for scale in (0.85, 1.0, 1.15):
-        tw = max(8, int(tmpl_gray.shape[1] * scale))
-        th = max(8, int(tmpl_gray.shape[0] * scale))
-        if tw > rw or th > rh:
-            continue
-        resized = cv2.resize(tmpl_gray, (tw, th), interpolation=cv2.INTER_AREA)
-        res = cv2.matchTemplate(roi_gray, resized, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, _ = cv2.minMaxLoc(res)
-        if max_val > best:
-            best = float(max_val)
-    return best
+    cv2.imwrite(str(debug_dir / "last_overlay.png"), overlay)
+    cv2.imwrite(str(debug_dir / "last_ok_search.png"), ok_search)
+    cv2.imwrite(str(debug_dir / "last_complete_roi.png"), complete_roi)
+    (debug_dir / "last_meta.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def send_pushover(user_key: str, app_token: str, title: str, message: str) -> None:
     if not user_key or not app_token:
-        print("Pushover keys missing; skipping alert.")
+        print("Pushover credentials not set; skipping notification.")
         return
-    payload = urlencode(
-        {
-            "user": user_key,
-            "token": app_token,
-            "title": title,
-            "message": message,
-        }
+    body = urlencode(
+        {"user": user_key, "token": app_token, "title": title, "message": message}
     ).encode("utf-8")
-    req = Request(
-        "https://api.pushover.net/1/messages.json", data=payload, method="POST"
-    )
+    req = Request("https://api.pushover.net/1/messages.json", data=body, method="POST")
     with urlopen(req, timeout=15) as resp:
         resp.read()
 
 
 def main() -> None:
-    device_index = int(os.getenv("CAPTURE_DEVICE_INDEX", "0"))
-    width = int(os.getenv("FRAME_WIDTH", "1920"))
-    height = int(os.getenv("FRAME_HEIGHT", "1080"))
-    interval_sec = float(os.getenv("INTERVAL_SEC", "10.0"))
-    confirm_hits = int(os.getenv("CONFIRM_HITS", "2"))
+    device_index = env_int("CAPTURE_DEVICE_INDEX", 0)
+    width = env_int("FRAME_WIDTH", 1920)
+    height = env_int("FRAME_HEIGHT", 1080)
+    interval_sec = env_float("INTERVAL_SEC", 10.0)
+    confirm_hits = env_int("CONFIRM_HITS", 2)
+    ok_threshold = env_float("OK_THRESHOLD", 0.35)
+    complete_threshold = env_float("COMPLETE_THRESHOLD", 0.35)
 
     target_dir = Path(os.getenv("TARGET_DIR", "./target"))
     cropped_dir = Path(os.getenv("TARGET_CROPPED_DIR", "./target-copped"))
     debug_dir = Path(os.getenv("DEBUG_CAPTURE_DIR", "./debug-capture"))
     out_dir = Path(os.getenv("OUT_DIR", "./captures"))
+
+    debug_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     user_key = os.getenv("PUSHOVER_USER_KEY", "").strip()
     app_token = os.getenv("PUSHOVER_APP_TOKEN", "").strip()
 
-    templates = crop_and_save_targets(target_dir, cropped_dir)
-    if not templates:
-        raise RuntimeError(f"No target images found in {target_dir}")
+    templates = build_target_crops(target_dir, cropped_dir)
+    if not templates.ok_templates:
+        raise RuntimeError(f"No OK templates built from {target_dir} or {cropped_dir}")
 
     cap = open_capture(device_index, width, height)
     hits = 0
     next_tick = time.monotonic()
-    print(f"Watching device {device_index} every {interval_sec}s (Ctrl+C to stop)...")
+
+    print(f"Watching device {device_index} every {interval_sec}s. Debug -> {debug_dir}")
 
     try:
         while True:
@@ -213,71 +267,64 @@ def main() -> None:
 
             ok, frame = cap.read()
             if not ok or frame is None:
+                print("Frame grab failed; reopening capture device.")
                 cap.release()
                 time.sleep(1.0)
                 cap = open_capture(device_index, width, height)
                 hits = 0
                 continue
 
-            box = find_popup_box(frame)
-            if box is None:
+            ok_search = crop_norm(frame, OK_SEARCH_NORM)
+            complete_roi = crop_norm(frame, COMPLETE_ROI_NORM)
+
+            ok_score, ok_match = match_edges(ok_search, templates.ok_templates)
+            complete_score, complete_match = match_edges(
+                complete_roi, templates.complete_templates
+            )
+
+            if ok_score < ok_threshold:
                 hits = 0
-                print("No popup box detected.")
-                continue
-
-            x, y, bw, bh = box
-            popup = frame[y : y + bh, x : x + bw]
-            ok_roi = normalize_gray(
-                popup[int(bh * 0.50) : int(bh * 0.95), int(bw * 0.20) : int(bw * 0.80)]
-            )
-            complete_roi = normalize_gray(
-                popup[int(bh * 0.04) : int(bh * 0.40), int(bw * 0.02) : int(bw * 0.48)]
-            )
-
-            ok_score = max(match_best(ok_roi, t["ok_tmpl"]) for t in templates)
-            complete_templates = [t for t in templates if t["is_complete"]]
-            complete_score = max(
-                (
-                    match_best(complete_roi, t["complete_tmpl"])
-                    for t in complete_templates
-                ),
-                default=0.0,
-            )
-
-            if ok_score < 0.55:
-                hits = 0
+                status = "waiting_ok"
             else:
                 hits += 1
+                if hits < confirm_hits:
+                    status = "confirming"
+                else:
+                    status = (
+                        "complete" if complete_score >= complete_threshold else "error"
+                    )
 
-            save_debug_segment(
-                debug_dir,
-                frame,
-                box,
-                popup,
-                ok_roi,
-                complete_roi,
-                ok_score,
-                complete_score,
-                hits,
-                confirm_hits,
+            write_debug_frame(
+                debug_dir=debug_dir,
+                frame=frame,
+                ok_search=ok_search,
+                complete_roi=complete_roi,
+                ok_score=ok_score,
+                ok_match=ok_match,
+                complete_score=complete_score,
+                complete_match=complete_match,
+                hits=hits,
+                confirm_hits=confirm_hits,
+                status=status,
             )
 
             print(
-                f"Sampled box={box} ok={ok_score:.3f} complete={complete_score:.3f} hits={hits}/{confirm_hits}"
+                f"[{status}] ok={ok_score:.3f} ({ok_match or '-'}) "
+                f"complete={complete_score:.3f} ({complete_match or '-'}) hits={hits}/{confirm_hits}"
             )
-            if hits < confirm_hits:
-                continue
 
-            is_success = complete_score >= 0.55
-
-            snap_path = out_dir / f"end_{'complete' if is_success else 'error'}.png"
-            cv2.imwrite(str(snap_path), frame)
-
-            status = "COMPLETE" if is_success else "ERROR"
-            msg = f"PS5 copy ended: {status} (ok={ok_score:.3f}, complete={complete_score:.3f})"
-            print(msg)
-            send_pushover(user_key, app_token, f"PS5 Copy: {status}", msg)
-            break
+            if hits >= confirm_hits:
+                is_success = complete_score >= complete_threshold
+                final_status = "COMPLETE" if is_success else "ERROR"
+                snap_path = out_dir / f"end_{final_status.lower()}.png"
+                cv2.imwrite(str(snap_path), frame)
+                msg = (
+                    f"PS5 copy ended: {final_status} "
+                    f"(ok={ok_score:.3f}, complete={complete_score:.3f})"
+                )
+                print(msg)
+                send_pushover(user_key, app_token, f"PS5 Copy: {final_status}", msg)
+                break
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
