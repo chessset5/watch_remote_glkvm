@@ -7,4 +7,9 @@ dependencies = [
     "pynput>=1.8.2",
     "python-dotenv>=1.2.4",
     "requests>=2.34.2",
+    "winrt-runtime>=4.2.1",
+    "winrt-windows-foundation>=4!10.0.28000.3231",
+    "winrt-windows-graphics-imaging>=4!10.0.28000.3231",
+    "winrt-windows-media-ocr>=4!10.0.28000.3231",
+    "winrt-windows-storage-streams>=4!10.0.28000.3231",
 ]
