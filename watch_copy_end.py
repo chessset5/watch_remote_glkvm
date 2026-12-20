@@ -56,6 +56,46 @@ def find_popup_box(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     return best
 
 
+def save_debug_segment(
+    debug_dir: Path,
+    frame: np.ndarray,
+    box: tuple[int, int, int, int],
+    popup: np.ndarray,
+    ok_roi: np.ndarray,
+    complete_roi: np.ndarray,
+    ok_score: float,
+    complete_score: float,
+    hits: int,
+    confirm_hits: int,
+) -> None:
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    x, y, bw, bh = box
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x, y), (x + bw, y + bh), (0, 255, 0), 2)
+    label = f"ok={ok_score:.3f} complete={complete_score:.3f} hits={hits}/{confirm_hits}"
+    text_y = max(28, y - 10)
+    cv2.putText(
+        overlay,
+        label,
+        (x, text_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (0, 255, 0),
+        2,
+        cv2.LINE_AA,
+    )
+
+    cv2.imwrite(str(debug_dir / "last_box_overlay.png"), overlay)
+    cv2.imwrite(str(debug_dir / "last_popup.png"), popup)
+    cv2.imwrite(str(debug_dir / "last_ok_roi.png"), ok_roi)
+    cv2.imwrite(str(debug_dir / "last_complete_roi.png"), complete_roi)
+    (debug_dir / "last_meta.txt").write_text(
+        f"box={box}\nok_score={ok_score:.4f}\ncomplete_score={complete_score:.4f}\nhits={hits}/{confirm_hits}\n",
+        encoding="utf-8",
+    )
+
+
 def crop_and_save_targets(target_dir: Path, out_dir: Path) -> list[dict]:
     out_dir.mkdir(parents=True, exist_ok=True)
     templates: list[dict] = []
@@ -148,6 +188,7 @@ def main() -> None:
 
     target_dir = Path(os.getenv("TARGET_DIR", "./target"))
     cropped_dir = Path(os.getenv("TARGET_CROPPED_DIR", "./target-copped"))
+    debug_dir = Path(os.getenv("DEBUG_CAPTURE_DIR", "./debug-capture"))
     out_dir = Path(os.getenv("OUT_DIR", "./captures"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -194,16 +235,6 @@ def main() -> None:
             )
 
             ok_score = max(match_best(ok_roi, t["ok_tmpl"]) for t in templates)
-            if ok_score < 0.55:
-                hits = 0
-                print(f"Box found, no OK match (best={ok_score:.3f}).")
-                continue
-
-            hits += 1
-            print(f"OK detected (score={ok_score:.3f}, hit={hits}/{confirm_hits}).")
-            if hits < confirm_hits:
-                continue
-
             complete_templates = [t for t in templates if t["is_complete"]]
             complete_score = max(
                 (
@@ -212,6 +243,31 @@ def main() -> None:
                 ),
                 default=0.0,
             )
+
+            if ok_score < 0.55:
+                hits = 0
+            else:
+                hits += 1
+
+            save_debug_segment(
+                debug_dir,
+                frame,
+                box,
+                popup,
+                ok_roi,
+                complete_roi,
+                ok_score,
+                complete_score,
+                hits,
+                confirm_hits,
+            )
+
+            print(
+                f"Sampled box={box} ok={ok_score:.3f} complete={complete_score:.3f} hits={hits}/{confirm_hits}"
+            )
+            if hits < confirm_hits:
+                continue
+
             is_success = complete_score >= 0.55
 
             snap_path = out_dir / f"end_{'complete' if is_success else 'error'}.png"
