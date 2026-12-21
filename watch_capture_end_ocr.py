@@ -75,18 +75,18 @@ def prep_for_ocr(
 
 def _ocr_winrt_sync(png_bytes: bytes) -> str:
     try:
-        from winrt.windows.graphics.imaging import BitmapDecoder  # type: ignore[import-not-found]
-        from winrt.windows.media.ocr import OcrEngine  # type: ignore[import-not-found]
-        from winrt.windows.storage.streams import InMemoryRandomAccessStream  # type: ignore[import-not-found]
+        from winrt.system import Array, UInt8
+        from winrt.windows.graphics.imaging import BitmapDecoder
+        from winrt.windows.media.ocr import OcrEngine
+        from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
     except Exception:
         return ""
 
     async def _run() -> str:
         stream = InMemoryRandomAccessStream()
-        writer = __import__(
-            "winrt.windows.storage.streams", fromlist=["DataWriter"]
-        ).DataWriter(stream)
-        writer.write_bytes(list(png_bytes))
+        writer = DataWriter(stream)
+        arr = Array(UInt8, png_bytes)
+        writer.write_bytes(arr)
         await writer.store_async()
         await writer.flush_async()
         stream.seek(0)
@@ -266,8 +266,8 @@ def main() -> None:
                     send_pushover(
                         user_key,
                         app_token,
-                        "PS5 Copy Warning",
-                        "Copying disappeared (capture read failed).",
+                        title="PS5 Copy Warning",
+                        message="Copying disappeared (capture read failed).",
                         priority=1,
                     )
                     last_state = state
@@ -284,7 +284,7 @@ def main() -> None:
             title_low = title_read.combined_lower
             btn_low = button_read.combined_lower
 
-            is_copying = "copying" in title_low or has_word(btn_low, "cancel")
+            is_cancel = has_word(btn_low, "cancel")
             has_ok = has_word(btn_low, "ok") and not has_word(btn_low, "cancel")
             has_complete = "complete" in title_low
 
@@ -292,7 +292,7 @@ def main() -> None:
                 missing_hits = 0
                 ok_hits += 1
                 state = "complete_pending" if has_complete else "failure_pending"
-            elif is_copying:
+            elif is_cancel:
                 saw_copying = True
                 ok_hits = 0
                 missing_hits = 0
