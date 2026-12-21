@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import io
+import datetime as dt
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -16,8 +17,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-TITLE_ROI_NORM = (0.25, 0.32, 0.65, 0.46)
+# Normalized (x0, y0, x1, y1) ROIs for a 1920x1080 PS5 capture frame.
+TITLE_ROI_NORM = (0.25, 0.31, 0.56, 0.41)
+PROGRESS_ROI_NORM = (0.25, 0.41, 0.75, 0.51)
+ERROR_ROI_NORM = (0.25, 0.38, 0.75, 0.54)
 BUTTON_ROI_NORM = (0.33, 0.52, 0.67, 0.70)
+
+OK_TOKEN_RE = re.compile(r"^0?ok$", re.IGNORECASE)
+OK_VARIATION_RE = re.compile(r"^(?:[o0]k|okay|o\.k\.?)$", re.IGNORECASE)
 
 
 @dataclass
@@ -75,17 +82,19 @@ def prep_for_ocr(
 
 def _ocr_winrt_sync(png_bytes: bytes) -> str:
     try:
-        from winrt.system import Array, UInt8
-        from winrt.windows.graphics.imaging import BitmapDecoder
-        from winrt.windows.media.ocr import OcrEngine
-        from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+        from winrt.system import Array, UInt8  # type: ignore[import-not-found]
+        from winrt.windows.graphics.imaging import BitmapDecoder  # type: ignore[import-not-found]
+        from winrt.windows.media.ocr import OcrEngine  # type: ignore[import-not-found]
+        from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream  # type: ignore[import-not-found]
     except Exception:
         return ""
 
     async def _run() -> str:
         stream = InMemoryRandomAccessStream()
         writer = DataWriter(stream)
-        arr = Array(UInt8, png_bytes)
+        arr = Array(UInt8, len(png_bytes))
+        for i, b in enumerate(png_bytes):
+            arr[i] = b
         writer.write_bytes(arr)
         await writer.store_async()
         await writer.flush_async()
@@ -134,11 +143,35 @@ def read_roi(roi_bgr: np.ndarray, backend: str, tesseract_cmd: str) -> ReadResul
     )
 
 
-def has_word(text_lower: str, word: str) -> bool:
-    tokens = "".join(
+def tokenize_alnum(text_lower: str) -> list[str]:
+    return "".join(
         ch if ch.isalnum() or ch.isspace() else " " for ch in text_lower
     ).split()
-    return word in tokens
+
+
+def has_word(text_lower: str, word: str) -> bool:
+    return word in tokenize_alnum(text_lower)
+
+
+def has_ok_button(button_read: ReadResult) -> bool:
+    for text in (button_read.raw_text, button_read.clahe_text):
+        cleaned = text.strip().lower()
+        tokens = tokenize_alnum(cleaned)
+        if "cancel" in tokens:
+            return False
+        if any(OK_VARIATION_RE.fullmatch(tok) is not None for tok in tokens):
+            return True
+        if OK_VARIATION_RE.fullmatch(cleaned.replace(" ", "")) is not None:
+            return True
+    return False
+
+
+def extract_progress_index(progress_read: ReadResult) -> str:
+    for text in (progress_read.clahe_text, progress_read.raw_text):
+        match = re.search(r"\b(\d+\s*/\s*\d+)\b", text)
+        if match:
+            return match.group(1).replace(" ", "")
+    return ""
 
 
 def send_pushover(
@@ -167,42 +200,68 @@ def send_pushover(
         resp.read()
 
 
+def append_ocr_history(debug_dir: Path, entry: str) -> None:
+    history_path = debug_dir / "ocr-history.txt"
+    ts = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    with history_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"[{ts}] {entry}\n")
+
+
 def write_debug(
     debug_dir: Path,
     frame: np.ndarray,
     title_roi: np.ndarray,
+    progress_roi: np.ndarray,
+    error_roi: np.ndarray,
     button_roi: np.ndarray,
     state: str,
     last_state: str,
-    saw_copying: bool,
-    hits: int,
+    ok_hits: int,
     confirm_hits: int,
+    progress_index: str,
     title_read: ReadResult,
+    progress_read: ReadResult,
+    error_read: ReadResult,
     button_read: ReadResult,
 ) -> None:
     h, w = frame.shape[:2]
     overlay = frame.copy()
 
-    t0 = (int(w * TITLE_ROI_NORM[0]), int(h * TITLE_ROI_NORM[1]))
-    t1 = (int(w * TITLE_ROI_NORM[2]), int(h * TITLE_ROI_NORM[3]))
-    b0 = (int(w * BUTTON_ROI_NORM[0]), int(h * BUTTON_ROI_NORM[1]))
-    b1 = (int(w * BUTTON_ROI_NORM[2]), int(h * BUTTON_ROI_NORM[3]))
+    def rect_pts(
+        rect: tuple[float, float, float, float],
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        return (int(w * rect[0]), int(h * rect[1])), (
+            int(w * rect[2]),
+            int(h * rect[3]),
+        )
+
+    t0, t1 = rect_pts(TITLE_ROI_NORM)
+    p0, p1 = rect_pts(PROGRESS_ROI_NORM)
+    e0, e1 = rect_pts(ERROR_ROI_NORM)
+    b0, b1 = rect_pts(BUTTON_ROI_NORM)
 
     cv2.rectangle(overlay, t0, t1, (0, 180, 255), 2)
+    cv2.rectangle(overlay, p0, p1, (255, 200, 0), 2)
+    cv2.rectangle(overlay, e0, e1, (0, 90, 255), 2)
     cv2.rectangle(overlay, b0, b1, (0, 255, 0), 2)
 
     lines = [
-        f"state={state} last_state={last_state} saw_copying={saw_copying} hits={hits}/{confirm_hits}",
+        (
+            f"state={state} last_state={last_state} ok_hits={ok_hits}/{confirm_hits} "
+            f"idx={progress_index or '-'}"
+        ),
         f"title_raw={title_read.raw_text!r} title_clahe={title_read.clahe_text!r}",
+        f"prog_raw={progress_read.raw_text!r} prog_clahe={progress_read.clahe_text!r}",
+        f"err_raw={error_read.raw_text!r} err_clahe={error_read.clahe_text!r}",
         f"btn_raw={button_read.raw_text!r} btn_clahe={button_read.clahe_text!r}",
     ]
     for idx, line in enumerate(lines):
         cv2.putText(
             overlay,
             line,
-            (24, 34 + idx * 28),
+            (24, 30 + idx * 25),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.72,
+            0.65,
             (0, 255, 0),
             2,
             cv2.LINE_AA,
@@ -210,8 +269,22 @@ def write_debug(
 
     cv2.imwrite(str(debug_dir / "last_overlay.png"), overlay)
     cv2.imwrite(str(debug_dir / "last_title_roi.png"), title_roi)
+    cv2.imwrite(str(debug_dir / "last_progress_roi.png"), progress_roi)
+    cv2.imwrite(str(debug_dir / "last_error_roi.png"), error_roi)
     cv2.imwrite(str(debug_dir / "last_button_roi.png"), button_roi)
     (debug_dir / "last_meta.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    append_ocr_history(
+        debug_dir,
+        (
+            f"state={state} last_state={last_state} ok_hits={ok_hits} "
+            f"idx={progress_index or '-'} | "
+            f"title=({title_read.raw_text!r}, {title_read.clahe_text!r}) | "
+            f"progress=({progress_read.raw_text!r}, {progress_read.clahe_text!r}) | "
+            f"error=({error_read.raw_text!r}, {error_read.clahe_text!r}) | "
+            f"button=({button_read.raw_text!r}, {button_read.clahe_text!r})"
+        ),
+    )
 
 
 def main() -> None:
@@ -236,9 +309,8 @@ def main() -> None:
 
     state = "init"
     last_state = "none"
-    saw_copying = False
     ok_hits = 0
-    missing_hits = 0
+    last_progress_index = ""
     next_tick = time.monotonic()
 
     print(
@@ -257,104 +329,79 @@ def main() -> None:
                 cap.release()
                 time.sleep(1.0)
                 cap = open_capture(device_index, width, height)
-                missing_hits += 1
                 state = "capture_error"
-                print(
-                    f"[{state}] last_state={last_state} missing_hits={missing_hits}/{confirm_hits}"
+                append_ocr_history(
+                    debug_dir,
+                    f"state={state} last_state={last_state} ok_hits={ok_hits} "
+                    f"idx={last_progress_index or '-'} | capture_read_failed",
                 )
-                if saw_copying and missing_hits >= confirm_hits:
-                    send_pushover(
-                        user_key,
-                        app_token,
-                        title="PS5 Copy Warning",
-                        message="Copying disappeared (capture read failed).",
-                        priority=1,
-                    )
-                    last_state = state
-                    break
+                print(
+                    f"[{state}] last_state={last_state} ok_hits={ok_hits}/{confirm_hits}"
+                )
                 last_state = state
                 continue
 
             title_roi = crop_norm(frame, TITLE_ROI_NORM)
+            progress_roi = crop_norm(frame, PROGRESS_ROI_NORM)
+            error_roi = crop_norm(frame, ERROR_ROI_NORM)
             button_roi = crop_norm(frame, BUTTON_ROI_NORM)
 
             title_read = read_roi(title_roi, ocr_backend, tesseract_cmd)
+            progress_read = read_roi(progress_roi, ocr_backend, tesseract_cmd)
+            error_read = read_roi(error_roi, ocr_backend, tesseract_cmd)
             button_read = read_roi(button_roi, ocr_backend, tesseract_cmd)
 
-            title_low = title_read.combined_lower
-            btn_low = button_read.combined_lower
-            btn_alt_low = btn_low.replace("0", "o")
+            progress_index = extract_progress_index(progress_read)
+            if progress_index:
+                last_progress_index = progress_index
 
-            is_cancel = has_word(btn_low, "cancel")
-            has_ok = (
-                has_word(btn_low, "ok") or has_word(btn_alt_low, "ok")
-            ) and not has_word(btn_low, "cancel")
-            has_complete = "complete" in title_low
-
-            if has_ok:
-                missing_hits = 0
-                ok_hits += 1
-                state = "complete_pending" if has_complete else "failure_pending"
-            elif is_cancel:
-                saw_copying = True
-                ok_hits = 0
-                missing_hits = 0
-                state = "copying"
-            else:
-                ok_hits = 0
-                missing_hits += 1
-                state = "copy_missing_pending" if saw_copying else "waiting"
+            has_ok = has_ok_button(button_read)
+            ok_hits = 1 if has_ok else 0
+            state = "ok_detected" if has_ok else "watching"
 
             write_debug(
                 debug_dir=debug_dir,
                 frame=frame,
                 title_roi=title_roi,
+                progress_roi=progress_roi,
+                error_roi=error_roi,
                 button_roi=button_roi,
                 state=state,
                 last_state=last_state,
-                saw_copying=saw_copying,
-                hits=ok_hits if has_ok else missing_hits,
-                confirm_hits=confirm_hits,
+                ok_hits=ok_hits,
+                confirm_hits=1,
+                progress_index=last_progress_index,
                 title_read=title_read,
+                progress_read=progress_read,
+                error_read=error_read,
                 button_read=button_read,
             )
 
             print(
-                f"[{state}] last_state={last_state} saw_copying={saw_copying} "
-                f"ok_hits={ok_hits} missing_hits={missing_hits} "
-                f"title={title_read.clahe_text!r} btn={button_read.clahe_text!r}"
+                f"[{state}] last_state={last_state} ok_hits={ok_hits}/1 "
+                f"idx={last_progress_index or '-'} title={title_read.clahe_text!r} "
+                f"btn={button_read.clahe_text!r}"
             )
 
-            if ok_hits >= confirm_hits:
-                is_success = has_complete
-                final_state = "complete" if is_success else "failure"
-                snap_path = out_dir / f"end_{final_state}.png"
+            if has_ok:
+                snap_path = out_dir / "end_ok.png"
                 cv2.imwrite(str(snap_path), frame)
+                detail = error_read.clahe_text or title_read.clahe_text
                 msg = (
-                    f"PS5 copy ended: {'SUCCESS (Complete)' if is_success else 'FAILURE (no Complete)'}. "
-                    f"title={title_read.clahe_text!r} btn={button_read.clahe_text!r}"
+                    f"OK button detected. "
+                    f"idx={last_progress_index or '-'}\n"
+                    f"btn={button_read.clahe_text or button_read.raw_text!r}\n"
+                    f"detail={detail!r}"
                 )
                 print(msg)
                 send_pushover(
                     user_key,
                     app_token,
-                    "PS5 Copy Complete" if is_success else "PS5 Copy Failed",
-                    msg,
+                    title="PS5 Copy Finished",
+                    message=msg,
                     priority=1,
                 )
-                last_state = final_state
-                break
-
-            if saw_copying and missing_hits >= confirm_hits:
-                snap_path = out_dir / "missing_copy.png"
-                cv2.imwrite(str(snap_path), frame)
-                msg = (
-                    f"WARNING: Copying disappeared after active copy "
-                    f"(last_state={last_state}, title={title_read.clahe_text!r}, btn={button_read.clahe_text!r})."
-                )
-                print(msg)
-                send_pushover(user_key, app_token, "PS5 Copy Warning", msg, priority=1)
-                last_state = "copy_missing"
+                last_state = "done"
                 break
 
             last_state = state
