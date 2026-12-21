@@ -472,9 +472,12 @@ def main() -> None:
                 cv2.imwrite(str(snap_path), frame)
 
                 jpeg_bytes = encode_jpeg_1080p(frame, quality=jpeg_quality)
+                pushover_img_path = debug_dir / "pushover_image.jpg"
                 if jpeg_bytes is not None:
-                    (out_dir / snap_name.replace(".png", ".jpg")).write_bytes(
-                        jpeg_bytes
+                    pushover_img_path.write_bytes(jpeg_bytes)
+                    print(
+                        f"Saved {pushover_img_path} ({len(jpeg_bytes):,} bytes / "
+                        f"{len(jpeg_bytes) / 1024:.1f} KiB)\n"
                     )
 
                 alert_title = (
