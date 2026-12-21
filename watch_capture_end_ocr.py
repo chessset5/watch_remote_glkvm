@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
@@ -23,7 +24,6 @@ PROGRESS_ROI_NORM = (0.25, 0.41, 0.75, 0.51)
 ERROR_ROI_NORM = (0.25, 0.38, 0.75, 0.54)
 BUTTON_ROI_NORM = (0.33, 0.52, 0.67, 0.70)
 
-OK_TOKEN_RE = re.compile(r"^0?ok$", re.IGNORECASE)
 OK_VARIATION_RE = re.compile(r"^(?:[o0]k|okay|o\.k\.?)$", re.IGNORECASE)
 
 
@@ -154,6 +154,7 @@ def has_word(text_lower: str, word: str) -> bool:
 
 
 def has_ok_button(button_read: ReadResult) -> bool:
+    """Match standalone OK/0K/okay/o.k. tokens while guarding against Cancel."""
     for text in (button_read.raw_text, button_read.clahe_text):
         cleaned = text.strip().lower()
         tokens = tokenize_alnum(cleaned)
@@ -174,25 +175,95 @@ def extract_progress_index(progress_read: ReadResult) -> str:
     return ""
 
 
+def encode_jpeg_1080p(frame: np.ndarray, quality: int = 60) -> bytes | None:
+    target = frame
+    h, w = frame.shape[:2]
+    if (w, h) != (1920, 1080):
+        target = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+
+    params: list[int] = [cv2.IMWRITE_JPEG_QUALITY, quality]
+    if hasattr(cv2, "IMWRITE_JPEG_OPTIMIZE"):
+        params.extend([cv2.IMWRITE_JPEG_OPTIMIZE, 1])
+    if hasattr(cv2, "IMWRITE_JPEG_PROGRESSIVE"):
+        params.extend([cv2.IMWRITE_JPEG_PROGRESSIVE, 1])
+
+    ok, buf = cv2.imencode(".jpg", target, params)
+    if not ok:
+        return None
+    return buf.tobytes()
+
+
+def _build_multipart_body(
+    fields: dict[str, str],
+    file_field: str,
+    filename: str,
+    content_type: str,
+    file_bytes: bytes,
+) -> tuple[bytes, str]:
+    boundary = f"----PushoverBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+
+    for name, value in fields.items():
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+
+    chunks.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
 def send_pushover(
     user_key: str,
     app_token: str,
     title: str,
     message: str,
     priority: int = 1,
+    image_bytes: bytes | None = None,
+    filename: str = "capture.jpg",
 ) -> None:
     if not user_key or not app_token:
         print("Pushover credentials missing; skipping alert.")
         return
-    payload = urlencode(
-        {
-            "user": user_key,
-            "token": app_token,
-            "title": title,
-            "message": message,
-            "priority": str(priority),
-        }
-    ).encode("utf-8")
+
+    fields = {
+        "user": user_key,
+        "token": app_token,
+        "title": title,
+        "message": message,
+        "priority": str(priority),
+    }
+
+    if image_bytes:
+        try:
+            body, content_type = _build_multipart_body(
+                fields=fields,
+                file_field="attachment",
+                filename=filename,
+                content_type="image/jpeg",
+                file_bytes=image_bytes,
+            )
+            req = Request(
+                "https://api.pushover.net/1/messages.json",
+                data=body,
+                headers={"Content-Type": content_type},
+                method="POST",
+            )
+            with urlopen(req, timeout=20) as resp:
+                resp.read()
+            return
+        except Exception as exc:
+            print(f"Pushover image upload failed ({exc}); falling back to text.")
+
+    payload = urlencode(fields).encode("utf-8")
     req = Request(
         "https://api.pushover.net/1/messages.json", data=payload, method="POST"
     )
@@ -293,6 +364,7 @@ def main() -> None:
     height = env_int("FRAME_HEIGHT", 1080)
     interval_sec = env_float("INTERVAL_SEC", 10.0)
     confirm_hits = env_int("CONFIRM_HITS", 2)
+    jpeg_quality = env_int("PUSHOVER_JPEG_QUALITY", 60)
 
     ocr_backend = os.getenv("OCR_BACKEND", "winrt").strip().lower()
     tesseract_cmd = os.getenv("TESSERACT_CMD", "").strip()
@@ -399,6 +471,12 @@ def main() -> None:
                 snap_path = out_dir / snap_name
                 cv2.imwrite(str(snap_path), frame)
 
+                jpeg_bytes = encode_jpeg_1080p(frame, quality=jpeg_quality)
+                if jpeg_bytes is not None:
+                    (out_dir / snap_name.replace(".png", ".jpg")).write_bytes(
+                        jpeg_bytes
+                    )
+
                 alert_title = (
                     "PS5 Copy Completed" if is_completed else "PS5 Copy has Stopped"
                 )
@@ -420,6 +498,8 @@ def main() -> None:
                     title=alert_title,
                     message=msg,
                     priority=alert_priority,
+                    image_bytes=jpeg_bytes,
+                    filename=snap_name.replace(".png", ".jpg"),
                 )
                 last_state = "complete" if is_completed else "stopped"
                 break
