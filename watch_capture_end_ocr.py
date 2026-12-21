@@ -384,24 +384,44 @@ def main() -> None:
             )
 
             if has_ok:
-                snap_path = out_dir / "end_ok.png"
+                title_low = title_read.combined_lower
+                error_low = error_read.combined_lower
+                has_complete = has_word(title_low, "complete")
+                has_error = (
+                    "something went wrong" in error_low
+                    or "can't copy" in error_low
+                    or "cant copy" in error_low
+                    or "ce-" in error_low
+                )
+                is_completed = has_complete and not has_error
+
+                snap_name = "end_complete.png" if is_completed else "end_stopped.png"
+                snap_path = out_dir / snap_name
                 cv2.imwrite(str(snap_path), frame)
+
+                alert_title = (
+                    "PS5 Copy Completed" if is_completed else "PS5 Copy has Stopped"
+                )
+                alert_priority = 0 if is_completed else 1
+
                 detail = error_read.clahe_text or title_read.clahe_text
-                msg = (
-                    f"OK button detected. "
-                    f"idx={last_progress_index or '-'}\n"
-                    f"btn={button_read.clahe_text or button_read.raw_text!r}\n"
-                    f"detail={detail!r}"
+                msg = "\n".join(
+                    [
+                        f"Status: {'completed' if is_completed else 'stopped/error'}",
+                        f"Index: {last_progress_index or '-'}",
+                        f"Button: {button_read.clahe_text or button_read.raw_text!r}",
+                        f"Detail: {detail!r}",
+                    ]
                 )
                 print(msg)
                 send_pushover(
                     user_key,
                     app_token,
-                    title="PS5 Copy Finished",
+                    title=alert_title,
                     message=msg,
-                    priority=1,
+                    priority=alert_priority,
                 )
-                last_state = "done"
+                last_state = "complete" if is_completed else "stopped"
                 break
 
             last_state = state
