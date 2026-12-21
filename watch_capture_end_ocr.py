@@ -283,9 +283,12 @@ def main() -> None:
 
             title_low = title_read.combined_lower
             btn_low = button_read.combined_lower
+            btn_alt_low = btn_low.replace("0", "o")
 
             is_cancel = has_word(btn_low, "cancel")
-            has_ok = has_word(btn_low, "ok") and not has_word(btn_low, "cancel")
+            has_ok = (
+                has_word(btn_low, "ok") or has_word(btn_alt_low, "ok")
+            ) and not has_word(btn_low, "cancel")
             has_complete = "complete" in title_low
 
             if has_ok:

@@ -4,3 +4,5 @@ captures/
 target/
 target-copped/
 debug-capture/
+.ignore/
+.vscode/
