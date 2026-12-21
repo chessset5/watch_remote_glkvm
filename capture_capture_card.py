@@ -22,7 +22,7 @@ def open_capture(index: int, width: int, height: int) -> cv2.VideoCapture:
 def main() -> None:
     device_index = int(os.getenv("CAPTURE_DEVICE_INDEX", "0"))
     out_dir = Path(os.getenv("OUT_DIR", "./captures"))
-    interval_sec = float(os.getenv("INTERVAL_SEC", "1.0"))
+    interval_sec = float(os.getenv("REPEAT_INTERVAL_SEC", "1.0"))
     width = int(os.getenv("FRAME_WIDTH", "1920"))
     height = int(os.getenv("FRAME_HEIGHT", "1080"))
 
